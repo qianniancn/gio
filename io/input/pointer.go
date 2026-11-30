@@ -963,9 +963,11 @@ func (q *pointerQueue) deliverDropEvent(handlers map[event.Tag]*handler, p point
 }
 
 func (q *pointerQueue) initiateTransfer(handlers map[event.Tag]*handler, types []string, evts []taggedEvent) []taggedEvent {
+	offered := unique(slices.Clone(types))
 	for k, h := range handlers {
-		if _, ok := firstMimeMatch(types, &h.filter.pointer); ok {
-			evts = append(evts, taggedEvent{tag: k, event: transfer.InitiateEvent{}})
+		accepted := unique(slices.Clone(h.filter.pointer.targetMimes))
+		if matched := intersect(offered, accepted); len(matched) > 0 {
+			evts = append(evts, taggedEvent{tag: k, event: transfer.InitiateEvent{Types: matched}})
 		}
 	}
 	return evts

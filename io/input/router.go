@@ -3,6 +3,7 @@
 package input
 
 import (
+	"cmp"
 	"image"
 	"io"
 	"slices"
@@ -507,6 +508,28 @@ func (q *Router) processEvent(e event.Event, system bool) {
 	default:
 		panic("unknown event type")
 	}
+}
+
+func unique[S ~[]E, E cmp.Ordered](values S) S {
+	slices.Sort(values)
+	return slices.Compact(values)
+}
+
+// intersect returns the common elements of two sorted sets.
+func intersect[S ~[]E, E cmp.Ordered](left, right S) S {
+	var common S
+	for len(left) > 0 && len(right) > 0 {
+		switch cmp.Compare(left[0], right[0]) {
+		case -1:
+			left = left[1:]
+		case 1:
+			right = right[1:]
+		default:
+			common = append(common, left[0])
+			left, right = left[1:], right[1:]
+		}
+	}
+	return common
 }
 
 func (q *Router) execute(c Command) {
