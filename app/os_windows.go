@@ -424,7 +424,7 @@ func windowProc(hwnd syscall.Handle, msg uint32, wParam, lParam uintptr) uintptr
 			return 0
 		}
 		if paths := dragQueryFiles(hDrop); len(paths) > 0 {
-			w.ProcessEvent(transfer.InitiateEvent{Types: []string{fileDropType}})
+			w.ProcessEvent(transfer.InitiateTargetEvent{Types: []string{fileDropType}})
 			w.ProcessEvent(fileDropEvent(f32.Pt(float32(point.X), float32(point.Y)), paths))
 		}
 		return 0
@@ -1165,8 +1165,14 @@ func loadCursor(cursor pointer.Cursor) (syscall.Handle, error) {
 	}
 }
 
-func (w *window) SetFileDropEnabled(enabled bool) {
-	windows.DragAcceptFiles(w.hwnd, enabled)
+func (w *window) SetDropTypes(types []string) {
+	for _, mime := range types {
+		if mime == fileDropType {
+			windows.DragAcceptFiles(w.hwnd, true)
+			return
+		}
+	}
+	windows.DragAcceptFiles(w.hwnd, false)
 }
 
 func (w *window) ShowTextInput(show bool) {

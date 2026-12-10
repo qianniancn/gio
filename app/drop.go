@@ -9,11 +9,20 @@ import (
 	"strings"
 
 	"gioui.org/f32"
+	"gioui.org/io/pointer"
 	"gioui.org/io/transfer"
 )
 
 // fileDropType is the MIME type for file URI lists.
 const fileDropType = "text/uri-list"
+
+func (c *callbacks) beginDrag(id pointer.ID) []string {
+	return c.w.queue.BeginDrag(id)
+}
+
+func (c *callbacks) requestDragData(mime string) io.ReadCloser {
+	return c.w.queue.RequestDragData(mime)
+}
 
 func platformDrop(pos f32.Point, mime string, reader io.ReadCloser) transfer.DataEvent {
 	return transfer.DataEvent{

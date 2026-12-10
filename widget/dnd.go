@@ -1,8 +1,6 @@
 package widget
 
 import (
-	"io"
-
 	"gioui.org/f32"
 	"gioui.org/gesture"
 	"gioui.org/io/event"
@@ -15,12 +13,16 @@ import (
 
 // Draggable makes a widget draggable.
 type Draggable struct {
-	// Type contains the MIME type and matches transfer.SourceOp.
+	// Type contains the MIME type.
 	Type string
+	// Contents supplies the drag data when requested.
+	// It is used from a single yet unspecified goroutine.
+	Contents transfer.Contents
 
-	drag  gesture.Drag
-	click f32.Point
-	pos   f32.Point
+	drag     gesture.Drag
+	click    f32.Point
+	pos      f32.Point
+	dragging bool
 }
 
 func (d *Draggable) Layout(gtx layout.Context, w, drag layout.Widget) layout.Dimensions {
@@ -46,12 +48,11 @@ func (d *Draggable) Layout(gtx layout.Context, w, drag layout.Widget) layout.Dim
 
 // Dragging returns whether d is being dragged.
 func (d *Draggable) Dragging() bool {
-	return d.drag.Dragging()
+	return d.drag.Dragging() || d.dragging
 }
 
-// Update the draggable and returns the MIME type for which the Draggable was
-// requested to offer data, if any
-func (d *Draggable) Update(gtx layout.Context) (mime string, requested bool) {
+// Update processes drag events for d.
+func (d *Draggable) Update(gtx layout.Context) {
 	pos := d.pos
 	for {
 		ev, ok := d.drag.Update(gtx.Metric, gtx.Source, gesture.Both)
@@ -68,22 +69,26 @@ func (d *Draggable) Update(gtx layout.Context) (mime string, requested bool) {
 	}
 	d.pos = pos
 
+	var types []string
+	if d.Type != "" {
+		types = []string{d.Type}
+	}
 	for {
-		e, ok := gtx.Event(transfer.SourceFilter{Target: d, Type: d.Type})
+		e, ok := gtx.Event(transfer.SourceFilter{
+			Target:   d,
+			Types:    types,
+			Contents: d.Contents,
+		})
 		if !ok {
 			break
 		}
-		if e, ok := e.(transfer.RequestEvent); ok {
-			return e.Type, true
+		switch e.(type) {
+		case transfer.InitiateSourceEvent:
+			d.dragging = true
+		case transfer.CancelEvent:
+			d.dragging = false
 		}
 	}
-	return "", false
-}
-
-// Offer the data ready for a drop. Must be called after being Requested.
-// The mime must be one in the requested list.
-func (d *Draggable) Offer(gtx layout.Context, mime string, data io.ReadCloser) {
-	gtx.Execute(transfer.OfferCmd{Tag: d, Type: mime, Data: data})
 }
 
 // Pos returns the drag position relative to its initial click position.

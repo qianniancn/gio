@@ -8,8 +8,47 @@ import (
 	"testing"
 
 	"gioui.org/f32"
+	"gioui.org/io/event"
 	"gioui.org/io/transfer"
+	"gioui.org/op"
 )
+
+type dropTestDriver struct{ driver }
+
+func (dropTestDriver) SetDropTypes([]string) {}
+func (dropTestDriver) SetAnimating(bool)     {}
+
+func TestDropTargetReregistered(test *testing.T) {
+	win := Window{driver: dropTestDriver{}}
+	target := transfer.TargetFilter{Target: new(int), Type: "text/plain"}
+	var ops op.Ops
+	event.Op(&ops, target.Target)
+	win.queue.Event(target)
+	win.queue.Frame(&ops)
+	win.updateState()
+
+	start := transfer.InitiateTargetEvent{Types: []string{target.Type}}
+	win.queue.Queue(start)
+	first, _ := win.queue.Event(target)
+	if _, ok := first.(transfer.InitiateTargetEvent); !ok {
+		test.Fatalf("first drag produced %T, want InitiateTargetEvent", first)
+	}
+	win.queue.Frame(nil)
+	win.updateState()
+	if ev, _ := win.queue.Event(target); ev != (transfer.CancelEvent{}) {
+		test.Fatalf("removing the target produced %T, want CancelEvent", ev)
+	}
+	win.queue.Frame(&ops)
+	win.updateState()
+	if ev, ok := win.queue.Event(target); ok {
+		test.Fatalf("restoring the target without a new drag produced %T", ev)
+	}
+	win.queue.Queue(start)
+	ev, _ := win.queue.Event(target)
+	if _, ok := ev.(transfer.InitiateTargetEvent); !ok {
+		test.Fatalf("next drag produced %T, want InitiateTargetEvent", ev)
+	}
+}
 
 func TestFileDropEvent(t *testing.T) {
 	for _, test := range []struct {
