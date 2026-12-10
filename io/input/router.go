@@ -53,8 +53,10 @@ type Router struct {
 	// Changes queued for next call to Frame.
 	commands []Command
 	// transfers is the pending transfer.DataEvent.Open functions.
-	transfers []io.ReadCloser
-	drops     []*pendingDrop
+	transfers   []io.ReadCloser
+	drops       []*pendingDrop
+	dragSource  event.Tag
+	dragSources []sourceOffer
 	// deferring is set if command execution and event delivery is deferred
 	// to the next frame.
 	deferring bool
@@ -480,9 +482,10 @@ func (f *filter) Matches(e event.Event) bool {
 }
 
 func (f *filter) Reset() {
+	clear(f.pointer.sources)
 	*f = filter{
 		pointer: pointerFilter{
-			sourceMimes: f.pointer.sourceMimes[:0],
+			sources:     f.pointer.sources[:0],
 			targetMimes: f.pointer.targetMimes[:0],
 		},
 	}
@@ -529,8 +532,8 @@ func (q *Router) processEvent(e event.Event, system bool) {
 			evts = append(evts, taggedEvent{tag: f, event: e})
 		}
 		q.changeState(e, state, evts)
-	// A platform drag starts with an InitiateEvent and ends with a DataEvent or CancelEvent.
-	case transfer.InitiateEvent:
+	// A platform drag starts with an InitiateTargetEvent and ends with a DataEvent or CancelEvent.
+	case transfer.InitiateTargetEvent:
 		var evts []taggedEvent
 		state.transferState, evts = q.pointer.queue.initiateExternal(q.handlers, state.transferState, e.Types)
 		q.changeState(e, state, evts)
@@ -572,16 +575,6 @@ func (q *Router) processEvent(e event.Event, system bool) {
 	default:
 		panic("unknown event type")
 	}
-}
-
-func mimeIntersection(source, target []string) []string {
-	var matched []string
-	for _, mime := range source {
-		if slices.Contains(target, mime) && !slices.Contains(matched, mime) {
-			matched = append(matched, mime)
-		}
-	}
-	return matched
 }
 
 func unique[S ~[]E, E cmp.Ordered](values S) S {
@@ -672,8 +665,6 @@ func (q *Router) executeCommand(c Command) stateChange {
 		state.keyState = state.keyState.softKeyboard(req.Show)
 	case key.SnippetCmd:
 		state.keyState = q.key.queue.setSnippet(state.keyState, req)
-	case transfer.OfferCmd:
-		state.pointerState, evts = q.pointer.queue.offer(q.handlers, state.pointerState, req)
 	case clipboard.WriteCmd:
 		q.cqueue.ProcessWriteClipboard(req)
 	case clipboard.ReadCmd:
@@ -862,8 +853,70 @@ func (q *Router) BindDropTarget(data transfer.DataEvent) event.Event {
 	return targetedDrop{DataEvent: data, target: target, targets: drag.targets}
 }
 
+// BeginDrag hands a pressed mouse pointer to the platform if its press hit a
+// drag source. It returns the offered types without requesting any data.
+func (q *Router) BeginDrag(id pointer.ID) []string {
+	if q.dragSource != nil {
+		return nil
+	}
+	state := q.lastState()
+	for i, p := range state.pointers {
+		if p.id != id || !p.pressed || p.last.Source != pointer.Mouse || p.last.Buttons != pointer.ButtonPrimary {
+			continue
+		}
+		var types []string
+		for _, tag := range p.handlers {
+			if h := q.handlers[tag]; h != nil && h.pointer.areaPlusOne != 0 && len(h.filter.pointer.sources) > 0 {
+				q.dragSource = tag
+				q.dragSources = slices.Clone(h.filter.pointer.sources)
+				types = make([]string, len(q.dragSources))
+				for j, s := range q.dragSources {
+					types[j] = s.mime
+				}
+				types = unique(types)
+				break
+			}
+		}
+		if len(types) == 0 {
+			return nil
+		}
+		var evts []taggedEvent
+		for _, tag := range p.handlers {
+			evts = append(evts, taggedEvent{tag: tag, event: pointer.Event{Kind: pointer.Cancel, PointerID: id, Source: p.last.Source}})
+		}
+		evts = append(evts, taggedEvent{tag: q.dragSource, event: transfer.InitiateSourceEvent{}})
+		state.pointers = slices.Delete(slices.Clone(state.pointers), i, i+1)
+		q.collapseState(len(q.changes) - 1)
+		q.changeState(nil, state, evts)
+		return types
+	}
+	return nil
+}
+
+// RequestDragData asks the active source for mime. The receiver owns the
+// returned reader; nil means the source does not supply that format.
+func (q *Router) RequestDragData(mime string) io.ReadCloser {
+	for _, s := range q.dragSources {
+		if s.mime == mime && s.contents != nil {
+			return s.contents.ContentsFor(mime)
+		}
+	}
+	return nil
+}
+
+// EndDrag notifies the source that the platform has finished with its offer.
+func (q *Router) EndDrag() {
+	if tag := q.dragSource; tag != nil {
+		q.dragSource = nil
+		q.dragSources = nil
+		current := &q.changes[0]
+		current.events = append(current.events, taggedEvent{tag: tag, event: transfer.CancelEvent{}})
+	}
+}
+
 // CloseTransfers releases data that has not been claimed when a window closes.
 func (q *Router) CloseTransfers() {
+	q.EndDrag()
 	for _, drop := range q.drops {
 		drop.discard()
 	}
@@ -874,6 +927,18 @@ func (q *Router) CloseTransfers() {
 		}
 	}
 	q.transfers = nil
+}
+
+// TransferTargetTypes lists the formats accepted by the current frame's drop targets.
+func (q *Router) TransferTargetTypes() []string {
+	var types []string
+	for _, h := range q.handlers {
+		if h.pointer.areaPlusOne == 0 {
+			continue
+		}
+		types = append(types, h.filter.pointer.targetMimes...)
+	}
+	return unique(types)
 }
 
 // TextInputState returns the input state from the most recent

@@ -73,6 +73,12 @@ func ExampleClickable_passthrough() {
 	// button2 clicked!
 }
 
+type stringContents string
+
+func (s stringContents) ContentsFor(string) io.ReadCloser {
+	return io.NopCloser(strings.NewReader(string(s)))
+}
+
 func ExampleDraggable_Layout() {
 	var r input.Router
 	gtx := layout.Context{
@@ -83,7 +89,10 @@ func ExampleDraggable_Layout() {
 	// mime is the type used to match drag and drop operations.
 	// It could be left empty in this example.
 	const mime = "MyMime"
-	drag := &widget.Draggable{Type: mime}
+	drag := &widget.Draggable{
+		Type:     mime,
+		Contents: stringContents("hello world"),
+	}
 	var drop int
 	// widget lays out the drag and drop handlers and processes
 	// the transfer events.
@@ -94,11 +103,7 @@ func ExampleDraggable_Layout() {
 			return layout.Dimensions{Size: sz}
 		}
 		drag.Layout(gtx, w, w)
-		// drag must respond with an Offer event when requested.
-		// Use the drag method for this.
-		if m, ok := drag.Update(gtx); ok {
-			drag.Offer(gtx, m, io.NopCloser(strings.NewReader("hello world")))
-		}
+		drag.Update(gtx)
 
 		// Setup the area for drops.
 		ds := clip.Rect{
@@ -127,26 +132,42 @@ func ExampleDraggable_Layout() {
 	widget()
 	r.Frame(gtx.Ops)
 
-	// Send drag and drop gesture events.
+	// Start a platform drag from the draggable.
 	r.Queue(
 		pointer.Event{
+			Source:   pointer.Mouse,
+			Buttons:  pointer.ButtonPrimary,
 			Kind:     pointer.Press,
 			Position: f32.Pt(5, 5), // in the drag area
 		},
 		pointer.Event{
+			Source:   pointer.Mouse,
+			Buttons:  pointer.ButtonPrimary,
 			Kind:     pointer.Move,
-			Position: f32.Pt(5, 5), // in the drop area
-		},
-		pointer.Event{
-			Kind:     pointer.Release,
-			Position: f32.Pt(30, 30), // in the drop area
+			Position: f32.Pt(6, 5), // start dragging
 		},
 	)
 	// Let the widget process the events.
-	widget()
-	r.Frame(gtx.Ops)
+	if len(r.BeginDrag(0)) == 0 {
+		return
+	}
+	data := r.RequestDragData(mime)
+	if data == nil {
+		return
+	}
 
-	// Process the transfer.DataEvent.
+	// The platform reports the drop, including a drop in the same window.
+	r.Queue(
+		transfer.InitiateTargetEvent{Types: []string{mime}},
+		transfer.DataEvent{
+			Method:   transfer.Drop,
+			Position: f32.Pt(30, 30),
+			Type:     mime,
+			Open: func() io.ReadCloser {
+				return data
+			},
+		},
+	)
 	widget()
 
 	// Output:

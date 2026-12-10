@@ -2,17 +2,22 @@ package widget
 
 import (
 	"image"
+	"io"
+	"strings"
 	"testing"
 
 	"gioui.org/f32"
-	"gioui.org/io/event"
 	"gioui.org/io/input"
 	"gioui.org/io/pointer"
-	"gioui.org/io/transfer"
 	"gioui.org/layout"
 	"gioui.org/op"
-	"gioui.org/op/clip"
 )
+
+type testContents func(mime string) io.ReadCloser
+
+func (f testContents) ContentsFor(mime string) io.ReadCloser {
+	return f(mime)
+}
 
 func TestDraggable(t *testing.T) {
 	var r input.Router
@@ -22,73 +27,51 @@ func TestDraggable(t *testing.T) {
 		Ops:         new(op.Ops),
 	}
 
+	reader := io.NopCloser(strings.NewReader("hello"))
 	drag := &Draggable{
 		Type: "file",
+		Contents: testContents(func(mime string) io.ReadCloser {
+			if mime != "file" {
+				return nil
+			}
+			return reader
+		}),
 	}
-	tgt := new(int)
-	defer pointer.PassOp{}.Push(gtx.Ops).Pop()
-	dims := drag.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+	drag.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 		return layout.Dimensions{Size: gtx.Constraints.Min}
 	}, nil)
-	stack := clip.Rect{Max: dims.Size}.Push(gtx.Ops)
-	event.Op(gtx.Ops, tgt)
-	stack.Pop()
 
 	drag.Update(gtx)
-	r.Event(transfer.TargetFilter{Target: tgt, Type: drag.Type})
 	r.Frame(gtx.Ops)
 	r.Queue(
 		pointer.Event{
-			Position: f32.Pt(10, 10),
+			Source:   pointer.Mouse,
+			Buttons:  pointer.ButtonPrimary,
+			Position: f32.Pt(5, 5),
 			Kind:     pointer.Press,
 		},
 		pointer.Event{
-			Position: f32.Pt(20, 10),
+			Source:   pointer.Mouse,
+			Buttons:  pointer.ButtonPrimary,
+			Position: f32.Pt(6, 5),
 			Kind:     pointer.Move,
 		},
-		pointer.Event{
-			Position: f32.Pt(20, 10),
-			Kind:     pointer.Release,
-		},
 	)
-	ofr := &offer{data: "hello"}
+	if types := r.BeginDrag(0); len(types) != 1 || types[0] != drag.Type {
+		t.Fatalf("unexpected drag types: %v", types)
+	}
 	drag.Update(gtx)
-	r.Event(transfer.TargetFilter{Target: tgt, Type: drag.Type})
-	drag.Offer(gtx, "file", ofr)
-
-	e, ok := r.Event(transfer.TargetFilter{Target: tgt, Type: drag.Type})
-	if !ok {
-		t.Fatalf("expected event")
+	if !drag.Dragging() {
+		t.Fatal("expected Dragging to be true after BeginDrag")
 	}
-	ev := e.(transfer.DataEvent)
-	if got, want := ev.Type, "file"; got != want {
-		t.Errorf("expected %v; got %v", got, want)
+	data := r.RequestDragData(drag.Type)
+	if data != reader {
+		t.Fatal("expected the offered reader")
 	}
-	if ofr.closed {
-		t.Error("offer closed prematurely")
+	data.Close()
+	r.EndDrag()
+	drag.Update(gtx)
+	if drag.Dragging() {
+		t.Fatal("expected Dragging to be false after EndDrag")
 	}
-	e, ok = r.Event(transfer.TargetFilter{Target: tgt, Type: drag.Type})
-	if !ok {
-		t.Fatalf("expected event")
-	}
-	if _, ok := e.(transfer.CancelEvent); !ok {
-		t.Fatalf("expected transfer.CancelEvent event")
-	}
-	r.Frame(gtx.Ops)
-	if !ofr.closed {
-		t.Error("offer was not closed")
-	}
-}
-
-// offer satisfies io.ReadCloser for use in data transfers.
-type offer struct {
-	data   string
-	closed bool
-}
-
-func (*offer) Read([]byte) (int, error) { return 0, nil }
-
-func (o *offer) Close() error {
-	o.closed = true
-	return nil
 }
