@@ -3,16 +3,21 @@
 package app
 
 import (
+	"bufio"
+	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
-	"gioui.org/io/transfer"
 	syscall "golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 	"image"
 	"io"
 	"math"
+	"net/url"
 	"os"
+	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -21,6 +26,9 @@ import (
 	"unicode/utf16"
 	"unicode/utf8"
 	"unsafe"
+
+	textunicode "golang.org/x/text/encoding/unicode"
+	"golang.org/x/text/transform"
 
 	"gioui.org/app/internal/windows"
 	"gioui.org/op"
@@ -32,6 +40,7 @@ import (
 	"gioui.org/io/key"
 	"gioui.org/io/pointer"
 	"gioui.org/io/system"
+	"gioui.org/io/transfer"
 )
 
 type Win32ViewEvent struct {
@@ -39,9 +48,13 @@ type Win32ViewEvent struct {
 }
 
 type window struct {
-	hwnd syscall.Handle
-	hdc  syscall.Handle
-	w    *callbacks
+	hwnd       syscall.Handle
+	hdc        syscall.Handle
+	w          *callbacks
+	dropTarget bool
+	dropTypes  []string
+	dragTypes  []string
+	dragging   bool
 
 	// cursorIn tracks whether the cursor was inside the window according
 	// to the most recent WM_SETCURSOR.
@@ -127,6 +140,10 @@ func newWindow(win *callbacks, options []Option) {
 		}
 		w.loop = newEventLoop(w.w, w.wakeup)
 		w.w.SetDriver(w)
+		// Without OLE, file drops are unavailable but the window works.
+		if windows.OleInitialize() == nil {
+			defer windows.OleUninitialize()
+		}
 		err := w.init()
 		done <- struct{}{}
 		if err != nil {
@@ -350,9 +367,9 @@ func windowProc(hwnd syscall.Handle, msg uint32, wParam, lParam uintptr) uintptr
 
 		w.pointerUpdate(pi, pid, pointerKind(msg, pi), lParam)
 	case windows.WM_CANCELMODE:
-		w.ProcessEvent(pointer.Event{
-			Kind: pointer.Cancel,
-		})
+		if !w.dragging {
+			w.ProcessEvent(pointer.Event{Kind: pointer.Cancel})
+		}
 	case windows.WM_SETFOCUS:
 		w.config.Focused = true
 		w.ProcessEvent(ConfigEvent{Config: w.config})
@@ -379,6 +396,7 @@ func windowProc(hwnd syscall.Handle, msg uint32, wParam, lParam uintptr) uintptr
 	case windows.WM_POINTERHWHEEL:
 		w.scrollEvent(wParam, lParam, true, getModifiers())
 	case windows.WM_DESTROY:
+		w.SetDropTypes(nil)
 		w.ProcessEvent(Win32ViewEvent{})
 		w.ProcessEvent(DestroyEvent{})
 		w.w = nil
@@ -415,18 +433,6 @@ func windowProc(hwnd syscall.Handle, msg uint32, wParam, lParam uintptr) uintptr
 			return 0
 		}
 		szp.Rgrc[0] = mi.WorkArea
-		return 0
-	case windows.WM_DROPFILES:
-		hDrop := syscall.Handle(wParam)
-		defer windows.DragFinish(hDrop)
-		point, client := windows.DragQueryPoint(hDrop)
-		if !client {
-			return 0
-		}
-		if paths := dragQueryFiles(hDrop); len(paths) > 0 {
-			w.ProcessEvent(transfer.InitiateTargetEvent{Types: []string{fileDropType}})
-			w.ProcessEvent(fileDropEvent(f32.Pt(float32(point.X), float32(point.Y)), paths))
-		}
 		return 0
 	case windows.WM_PAINT:
 		w.draw(true)
@@ -586,6 +592,344 @@ func dragQueryFiles(hDrop syscall.Handle) []string {
 	return paths
 }
 
+func (w *window) SetDropTypes(types []string) {
+	w.dropTypes = types
+	enabled := len(types) != 0
+	if enabled == w.dropTarget {
+		return
+	}
+	if !enabled {
+		windows.RevokeDragDrop(w.hwnd)
+		w.dropTarget = false
+		w.w.ProcessEvent(transfer.CancelEvent{})
+		return
+	}
+	if err := windows.RegisterDropTarget(w.hwnd, w); err != nil {
+		return
+	}
+	w.dropTarget = true
+}
+
+func (w *window) dropTypeAt(pos f32.Point) string {
+	for _, mime := range w.dragTypes {
+		if w.w.AcceptsTransferAt(mime, pos) {
+			return mime
+		}
+	}
+	return ""
+}
+
+func dragFormats(mime string) []windows.FormatEtc {
+	if mime == "" {
+		return nil
+	}
+	fileDropFormat := windows.FormatEtc{
+		Format: windows.CF_HDROP,
+		Aspect: windows.DVASPECT_CONTENT,
+		Index:  -1,
+		Tymed:  windows.TYMED_HGLOBAL,
+	}
+	var formats []windows.FormatEtc
+	if mime == fileDropType {
+		formats = append(formats, fileDropFormat)
+	}
+	format := fileDropFormat
+	if mime == "text/plain" || strings.EqualFold(mime, "text/plain;charset=utf-8") {
+		format.Format = windows.CF_UNICODETEXT
+		formats = append(formats, format)
+	}
+	if id, err := windows.RegisterClipboardFormat("Gio MIME: " + mime); err == nil {
+		format.Format = uint16(id)
+		formats = append(formats, format)
+	}
+	return formats
+}
+
+func readOLEDrop(obj *windows.DataObject, format windows.FormatEtc, mime string, pos f32.Point) (transfer.DataEvent, bool) {
+	medium, err := obj.GetData(&format)
+	if err != nil {
+		return transfer.DataEvent{}, false
+	}
+	if medium.Tymed != windows.TYMED_HGLOBAL || medium.Handle == 0 {
+		windows.ReleaseStgMedium(&medium)
+		return transfer.DataEvent{}, false
+	}
+	if format.Format == windows.CF_HDROP {
+		paths := dragQueryFiles(medium.Handle)
+		windows.ReleaseStgMedium(&medium)
+		if len(paths) != 0 {
+			return fileDropEvent(pos, paths), true
+		}
+		return transfer.DataEvent{}, false
+	}
+	size := windows.GlobalSize(medium.Handle)
+	if size > uintptr(^uint(0)>>1) {
+		windows.ReleaseStgMedium(&medium)
+		return transfer.DataEvent{}, false
+	}
+	mem, err := windows.GlobalLock(medium.Handle)
+	if err != nil {
+		windows.ReleaseStgMedium(&medium)
+		return transfer.DataEvent{}, false
+	}
+	release := func() {
+		windows.GlobalUnlock(medium.Handle)
+		windows.ReleaseStgMedium(&medium)
+	}
+	buf := unsafe.Slice((*byte)(mem), int(size))
+	if format.Format == windows.CF_UNICODETEXT {
+		text := unsafe.Slice((*uint16)(mem), int(size/2))
+		if end := slices.Index(text, 0); end >= 0 {
+			text = text[:end]
+		}
+		buf = buf[:2*len(text)]
+	} else {
+		if len(buf) < 8 || binary.LittleEndian.Uint64(buf) > uint64(len(buf)-8) {
+			release()
+			return transfer.DataEvent{}, false
+		}
+		buf = buf[8 : 8+binary.LittleEndian.Uint64(buf)]
+	}
+	if medium.UnkForRelease != 0 {
+		buf = slices.Clone(buf)
+		release()
+		release = nil
+	}
+	var reader io.Reader = bytes.NewReader(buf)
+	if format.Format == windows.CF_UNICODETEXT {
+		reader = dragUTF16.NewDecoder().Reader(reader)
+	}
+	return platformDrop(pos, mime, &nativeDropReader{Reader: reader, release: release}), true
+}
+
+func (w *window) runDrag(types []string) {
+	var formats []windows.FormatEtc
+	mimes := make(map[uint16]string)
+	for _, mime := range types {
+		for _, format := range dragFormats(mime) {
+			if _, exists := mimes[format.Format]; !exists {
+				formats = append(formats, format)
+				mimes[format.Format] = mime
+			}
+		}
+	}
+	obj := windows.NewDragData(formats, func(format uint16) syscall.Handle {
+		if w.w == nil {
+			return 0
+		}
+		reader := w.w.requestDragData(mimes[format])
+		if reader == nil {
+			return 0
+		}
+		defer reader.Close()
+		return renderDragMedium(format, reader)
+	})
+	if slices.Contains(types, fileDropType) {
+		obj.ShellDoDragDrop(w.hwnd)
+	} else {
+		obj.DoDragDrop()
+	}
+}
+
+var dragUTF16 = textunicode.UTF16(textunicode.LittleEndian, textunicode.IgnoreBOM)
+
+func renderDragMedium(format uint16, reader io.Reader) syscall.Handle {
+	buffer := new(memBuffer)
+	var err error
+	switch format {
+	case windows.CF_HDROP:
+		err = writeDragFiles(buffer, reader)
+	case windows.CF_UNICODETEXT:
+		_, err = io.Copy(buffer, transform.NewReader(reader, dragUTF16.NewEncoder()))
+		if err == nil {
+			_, err = buffer.Write([]byte{0, 0})
+		}
+	default:
+		buffer.len = 8
+		var count int64
+		count, err = io.Copy(buffer, reader)
+		if err == nil {
+			_, err = buffer.WriteAt(binary.LittleEndian.AppendUint64(nil, uint64(count)), 0)
+		}
+	}
+	if err != nil {
+		if buffer.handle != 0 {
+			windows.GlobalFree(buffer.handle)
+		}
+		return 0
+	}
+	return buffer.handle
+}
+
+type memBuffer struct {
+	handle   syscall.Handle
+	len, cap int
+}
+
+func (buffer *memBuffer) Write(data []byte) (int, error) {
+	n, err := buffer.WriteAt(data, int64(buffer.len))
+	buffer.len += n
+	return n, err
+}
+
+func (buffer *memBuffer) WriteAt(data []byte, off int64) (int, error) {
+	if len(data) == 0 {
+		return 0, nil
+	}
+	if off < 0 || off > int64(math.MaxInt-len(data)) {
+		return 0, errors.New("drag data too large")
+	}
+	end := int(off) + len(data)
+	if end > buffer.cap {
+		size := max(end, buffer.cap*2)
+		var handle syscall.Handle
+		var err error
+		if buffer.handle == 0 {
+			handle, err = windows.GlobalAlloc(size)
+		} else {
+			handle, err = windows.GlobalReAlloc(buffer.handle, size)
+		}
+		if err != nil {
+			return 0, err
+		}
+		buffer.handle, buffer.cap = handle, size
+	}
+	mem, err := windows.GlobalLock(buffer.handle)
+	if err != nil {
+		return 0, err
+	}
+	defer windows.GlobalUnlock(buffer.handle)
+	n := copy(unsafe.Slice((*byte)(mem), buffer.cap)[off:], data)
+	return n, nil
+}
+
+// writeDragFiles serializes file paths into the DROPFILES format expected by CF_HDROP.
+// The data begins with a 20-byte DROPFILES header (pFiles offset, pt, fNC, fWide)
+// followed by a double-null-terminated list of null-terminated UTF-16 file paths.
+func writeDragFiles(dst io.Writer, src io.Reader) error {
+	if _, err := dst.Write([]byte{0: 20, 16: 1, 19: 0}); err != nil {
+		return err
+	}
+	lines := bufio.NewReader(src)
+	var found bool
+	for {
+		line, err := lines.ReadString('\n')
+		if err != nil && err != io.EOF {
+			return err
+		}
+		if line == "" && err == io.EOF {
+			break
+		}
+		line = strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r")
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		uri, err := url.Parse(line)
+		if err != nil || uri.Scheme != "file" {
+			return errors.New("invalid file URI")
+		}
+		path := uri.Path
+		if uri.Host != "" && !strings.EqualFold(uri.Host, "localhost") {
+			path = "//" + uri.Host + path
+		} else if len(path) >= 3 && path[0] == '/' && path[2] == ':' {
+			path = path[1:]
+		}
+		path = filepath.FromSlash(path)
+		if !filepath.IsAbs(path) {
+			return errors.New("expected an absolute file path")
+		}
+		wide, err := syscall.UTF16FromString(path)
+		if err != nil {
+			return err
+		}
+		if err := binary.Write(dst, binary.LittleEndian, wide); err != nil {
+			return err
+		}
+		found = true
+	}
+	if !found {
+		return errors.New("empty file list")
+	}
+	_, err := dst.Write([]byte{0, 0})
+	return err
+}
+
+func (w *window) DragEnter(data *windows.DataObject, pt windows.Point, effect *uint32) uintptr {
+	w.dragTypes = nil
+	for _, mime := range w.dropTypes {
+		for _, format := range dragFormats(mime) {
+			if data.QueryGetData(&format) {
+				w.dragTypes = append(w.dragTypes, mime)
+				break
+			}
+		}
+	}
+	w.platformDragEvent(transfer.InitiateTargetEvent{Types: w.dragTypes})
+	w.updateDrag(pt, effect)
+	return 0
+}
+
+func (w *window) DragOver(pt windows.Point, effect *uint32) uintptr {
+	w.updateDrag(pt, effect)
+	return 0
+}
+
+func (w *window) clientPoint(pt windows.Point) f32.Point {
+	windows.ScreenToClient(w.hwnd, &pt)
+	return f32.Pt(float32(pt.X), float32(pt.Y))
+}
+
+func (w *window) updateDrag(pt windows.Point, effect *uint32) {
+	allowed := *effect
+	*effect = 0
+	if len(w.dragTypes) == 0 {
+		return
+	}
+	pos := w.clientPoint(pt)
+	if allowed&windows.DROPEFFECT_COPY != 0 && w.dropTypeAt(pos) != "" {
+		*effect = windows.DROPEFFECT_COPY
+	}
+}
+
+func (w *window) DragLeave() uintptr {
+	w.endDrag()
+	return 0
+}
+
+func (w *window) endDrag() {
+	w.dragTypes = nil
+	w.platformDragEvent(transfer.CancelEvent{})
+}
+
+// Drop delivers the dropped files. OLE doesn't call DragLeave after Drop,
+// so Drop ends the drag itself.
+func (w *window) Drop(data *windows.DataObject, pt windows.Point, effect *uint32) uintptr {
+	w.updateDrag(pt, effect)
+	allowed := *effect
+	*effect = 0
+	if allowed != 0 {
+		pos := w.clientPoint(pt)
+		mime := w.dropTypeAt(pos)
+		for _, format := range dragFormats(mime) {
+			if evt, ok := readOLEDrop(data, format, mime, pos); ok {
+				w.platformDragEvent(evt)
+				*effect = windows.DROPEFFECT_COPY
+				break
+			}
+		}
+	}
+	w.endDrag()
+	return 0
+}
+
+func (w *window) platformDragEvent(e event.Event) {
+	w.ProcessEvent(e)
+	// OLE runs its own message loop during the drag, so draw here.
+	if w.animating && w.hwnd != 0 {
+		w.draw(false)
+	}
+}
+
 // getModifiers reports the currently pressed modifier keys.
 // GetKeyState uses the high-order bit for the pressed state:
 // https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getkeystate
@@ -739,6 +1083,20 @@ func (w *window) pointerUpdate(pi windows.PointerInfo, pid pointer.ID, kind poin
 	np := windows.Point{X: int32(x), Y: int32(y)}
 	windows.ScreenToClient(w.hwnd, &np)
 	p := f32.Point{X: float32(np.X), Y: float32(np.Y)}
+	if src == pointer.Mouse && w.dragging {
+		return
+	}
+	if src == pointer.Mouse && kind == pointer.Move && getPointerButtons(pi) == pointer.ButtonPrimary {
+		if types := w.w.beginDrag(pid); len(types) > 0 {
+			w.dragging = true
+			w.runDrag(types)
+			w.dragging = false
+			if w.w != nil {
+				w.w.DragEnded()
+			}
+			return
+		}
+	}
 	w.ProcessEvent(pointer.Event{
 		Kind:      kind,
 		Source:    src,
@@ -1014,7 +1372,12 @@ func (w *window) Configure(options []Option) {
 			height = r.Bottom - r.Top
 		} else {
 			// Enable drop shadows when we draw decorations.
-			windows.DwmExtendFrameIntoClientArea(w.hwnd, windows.Margins{-1, -1, -1, -1})
+			windows.DwmExtendFrameIntoClientArea(w.hwnd, windows.Margins{
+				CxLeftWidth:    -1,
+				CxRightWidth:   -1,
+				CyTopHeight:    -1,
+				CyBottomHeight: -1,
+			})
 		}
 		if wr.Right-wr.Left != width || wr.Bottom-wr.Top != height {
 			swpStyle &^= windows.SWP_NOMOVE | windows.SWP_NOSIZE
@@ -1163,16 +1526,6 @@ func loadCursor(cursor pointer.Cursor) (syscall.Handle, error) {
 	default:
 		return windows.LoadCursor(windowsCursor[cursor])
 	}
-}
-
-func (w *window) SetDropTypes(types []string) {
-	for _, mime := range types {
-		if mime == fileDropType {
-			windows.DragAcceptFiles(w.hwnd, true)
-			return
-		}
-	}
-	windows.DragAcceptFiles(w.hwnd, false)
 }
 
 func (w *window) ShowTextInput(show bool) {
